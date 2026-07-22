@@ -10,9 +10,13 @@ import androidx.activity.ComponentActivity
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -23,7 +27,6 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.imePadding
-import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -35,6 +38,8 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.CloudQueue
 import androidx.compose.material.icons.rounded.ErrorOutline
+import androidx.compose.material.icons.rounded.ExpandLess
+import androidx.compose.material.icons.rounded.ExpandMore
 import androidx.compose.material.icons.rounded.Lock
 import androidx.compose.material.icons.rounded.NotificationsActive
 import androidx.compose.material.icons.rounded.Refresh
@@ -67,13 +72,15 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.blur
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.shadow
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.input.VisualTransformation
@@ -157,6 +164,7 @@ private fun ListenerScreen() {
         settings.webhookSecret.isNotBlank() &&
         settings.allowedPackage.isNotBlank() &&
         settings.deviceId.isNotBlank()
+    var connectionExpanded by remember { mutableStateOf(!connectionConfigured) }
     val listenerEnabled = remember(refresh) {
         Settings.Secure.getString(context.contentResolver, "enabled_notification_listeners")
             ?.contains(context.packageName) == true
@@ -192,115 +200,128 @@ private fun ListenerScreen() {
                         failed = failed,
                     )
                     GlassPanel {
-                        SectionHeader(
-                            icon = Icons.Rounded.Security,
+                        ExpandableSectionHeader(
                             title = "Secure connection",
-                            subtitle = "Credentials are encrypted with Android Keystore.",
-                        )
-                        Input(
-                            if (BuildConfig.STAGING_LOOPBACK_ONLY) "Webhook USB loopback URL" else "Webhook HTTPS URL",
-                            settings.webhookUrl,
-                        ) {
-                            settings = settings.copy(webhookUrl = it)
-                        }
-                        SecretInput(
-                            label = "Bearer webhook token",
-                            value = settings.webhookToken,
-                            visible = showToken,
-                            onVisibilityChange = { showToken = !showToken },
-                        ) { settings = settings.copy(webhookToken = it) }
-                        SecretInput(
-                            label = "HMAC signing secret",
-                            value = settings.webhookSecret,
-                            visible = showSecret,
-                            onVisibilityChange = { showSecret = !showSecret },
-                        ) { settings = settings.copy(webhookSecret = it) }
-                        Input("GoPay Merchant package", settings.allowedPackage) {
-                            settings = settings.copy(allowedPackage = it)
-                        }
-                        Input("Device ID (must match server)", settings.deviceId) {
-                            settings = settings.copy(deviceId = it)
-                        }
-                        Surface(
-                            color = Color.White.copy(alpha = 0.035f),
-                            shape = RoundedCornerShape(16.dp),
-                            border = BorderStroke(1.dp, Color.White.copy(alpha = 0.07f)),
-                        ) {
-                            Row(
-                                Modifier.fillMaxWidth().padding(14.dp),
-                                verticalAlignment = Alignment.CenterVertically,
-                            ) {
-                                Column(Modifier.weight(1f)) {
-                                    Text("Forward payments", fontWeight = FontWeight.SemiBold)
-                                    Text(
-                                        "Keeps the listener and retry queue active.",
-                                        color = TextSecondary,
-                                        style = MaterialTheme.typography.bodySmall,
-                                    )
-                                }
-                                Switch(
-                                    checked = settings.enabled,
-                                    onCheckedChange = { settings = settings.copy(enabled = it) },
-                                )
-                            }
-                        }
-                        Button(
-                            onClick = {
-                                val trimmedSettings = settings.copy(
-                                    webhookUrl = settings.webhookUrl.trim(),
-                                    webhookToken = settings.webhookToken.trim(),
-                                    webhookSecret = settings.webhookSecret.trim(),
-                                    allowedPackage = settings.allowedPackage.trim(),
-                                    deviceId = settings.deviceId.trim(),
-                                )
-                                val cleanConnectionConfigured =
-                                    WebhookUrlPolicy.isAllowed(trimmedSettings.webhookUrl) &&
-                                        trimmedSettings.webhookToken.isNotBlank() &&
-                                        trimmedSettings.webhookSecret.isNotBlank() &&
-                                        trimmedSettings.allowedPackage.isNotBlank() &&
-                                        trimmedSettings.deviceId.isNotBlank()
-                                val cleanSettings = trimmedSettings.copy(
-                                    enabled = trimmedSettings.enabled && cleanConnectionConfigured,
-                                )
-                                settings = cleanSettings
-                                preferences.save(cleanSettings)
-                                preferences.retryConfigurationFailures()
-
-                                if (cleanSettings.enabled) {
-                                    UploadWorker.enqueue(context)
-                                    UploadWorker.scheduleSafetyNet(context)
-                                    runCatching { ListenerForegroundService.start(context) }
-                                    if (!notificationPermissionGranted &&
-                                        Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU
-                                    ) {
-                                        permissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
-                                    }
-                                } else {
-                                    UploadWorker.cancelScheduledWork(context)
-                                    ListenerForegroundService.stop(context)
-                                }
-
-                                refresh++
-                                scope.launch {
-                                    snackbar.showSnackbar(
-                                        if (cleanSettings.enabled && cleanConnectionConfigured) {
-                                            "Encrypted configuration saved. Listener guard started."
-                                        } else {
-                                            "Configuration saved. Complete all fields before forwarding."
-                                        },
-                                    )
-                                }
+                            subtitle = if (connectionConfigured) {
+                                "Configured securely with Android Keystore."
+                            } else {
+                                "Complete the encrypted webhook credentials."
                             },
-                            modifier = Modifier.fillMaxWidth(),
-                            shape = RoundedCornerShape(16.dp),
-                            colors = ButtonDefaults.buttonColors(
-                                containerColor = Purple,
-                                contentColor = Color(0xFF190D29),
-                            ),
-                        ) {
-                            Icon(Icons.Rounded.Lock, contentDescription = null)
-                            Spacer(Modifier.width(8.dp))
-                            Text("Save encrypted configuration", fontWeight = FontWeight.Bold)
+                            expanded = connectionExpanded,
+                            onToggle = { connectionExpanded = !connectionExpanded },
+                        )
+                        AnimatedVisibility(visible = connectionExpanded) {
+                            Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                                Input(
+                                    if (BuildConfig.STAGING_LOOPBACK_ONLY) "Webhook USB loopback URL" else "Pinned webhook endpoint",
+                                    settings.webhookUrl,
+                                    readOnly = true,
+                                ) {
+                                    // Production and staging endpoints are pinned at build time.
+                                }
+                                SecretInput(
+                                    label = "Bearer webhook token",
+                                    value = settings.webhookToken,
+                                    visible = showToken,
+                                    onVisibilityChange = { showToken = !showToken },
+                                ) { settings = settings.copy(webhookToken = it) }
+                                SecretInput(
+                                    label = "HMAC signing secret",
+                                    value = settings.webhookSecret,
+                                    visible = showSecret,
+                                    onVisibilityChange = { showSecret = !showSecret },
+                                ) { settings = settings.copy(webhookSecret = it) }
+                                Input("GoPay Merchant package", settings.allowedPackage) {
+                                    settings = settings.copy(allowedPackage = it)
+                                }
+                                Input("Device ID (must match server)", settings.deviceId) {
+                                    settings = settings.copy(deviceId = it)
+                                }
+                                Surface(
+                                    color = Color.White.copy(alpha = 0.035f),
+                                    shape = RoundedCornerShape(16.dp),
+                                    border = BorderStroke(1.dp, Color.White.copy(alpha = 0.07f)),
+                                ) {
+                                    Row(
+                                        Modifier.fillMaxWidth().padding(14.dp),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                    ) {
+                                        Column(Modifier.weight(1f)) {
+                                            Text("Forward payments", fontWeight = FontWeight.SemiBold)
+                                            Text(
+                                                "Keeps the listener and retry queue active.",
+                                                color = TextSecondary,
+                                                style = MaterialTheme.typography.bodySmall,
+                                            )
+                                        }
+                                        Switch(
+                                            checked = settings.enabled,
+                                            onCheckedChange = { settings = settings.copy(enabled = it) },
+                                        )
+                                    }
+                                }
+                                Button(
+                                    onClick = {
+                                        val trimmedSettings = settings.copy(
+                                            webhookUrl = settings.webhookUrl.trim(),
+                                            webhookToken = settings.webhookToken.trim(),
+                                            webhookSecret = settings.webhookSecret.trim(),
+                                            allowedPackage = settings.allowedPackage.trim(),
+                                            deviceId = settings.deviceId.trim(),
+                                        )
+                                        val cleanConnectionConfigured =
+                                            WebhookUrlPolicy.isAllowed(trimmedSettings.webhookUrl) &&
+                                                trimmedSettings.webhookToken.isNotBlank() &&
+                                                trimmedSettings.webhookSecret.isNotBlank() &&
+                                                trimmedSettings.allowedPackage.isNotBlank() &&
+                                                trimmedSettings.deviceId.isNotBlank()
+                                        val cleanSettings = trimmedSettings.copy(
+                                            enabled = trimmedSettings.enabled && cleanConnectionConfigured,
+                                        )
+                                        settings = cleanSettings
+                                        preferences.save(cleanSettings)
+                                        preferences.retryConfigurationFailures()
+
+                                        if (cleanSettings.enabled) {
+                                            UploadWorker.enqueue(context)
+                                            UploadWorker.scheduleSafetyNet(context)
+                                            runCatching { ListenerForegroundService.start(context) }
+                                            if (!notificationPermissionGranted &&
+                                                Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU
+                                            ) {
+                                                permissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+                                            }
+                                        } else {
+                                            UploadWorker.cancelScheduledWork(context)
+                                            ListenerForegroundService.stop(context)
+                                        }
+
+                                        if (cleanConnectionConfigured) {
+                                            connectionExpanded = false
+                                        }
+                                        refresh++
+                                        scope.launch {
+                                            snackbar.showSnackbar(
+                                                if (cleanSettings.enabled && cleanConnectionConfigured) {
+                                                    "Encrypted configuration saved. Listener guard started."
+                                                } else {
+                                                    "Configuration saved. Complete all fields before forwarding."
+                                                },
+                                            )
+                                        }
+                                    },
+                                    modifier = Modifier.fillMaxWidth(),
+                                    shape = RoundedCornerShape(16.dp),
+                                    colors = ButtonDefaults.buttonColors(
+                                        containerColor = Purple,
+                                        contentColor = Color(0xFF190D29),
+                                    ),
+                                ) {
+                                    Icon(Icons.Rounded.Lock, contentDescription = null)
+                                    Spacer(Modifier.width(8.dp))
+                                    Text("Save encrypted configuration", fontWeight = FontWeight.Bold)
+                                }
+                            }
                         }
                     }
 
@@ -354,22 +375,35 @@ private fun GlassBackground(content: @Composable () -> Unit) {
             ),
         ),
     ) {
-        Box(
-            Modifier
-                .align(Alignment.TopEnd)
-                .offset(x = 80.dp, y = (-70).dp)
-                .size(230.dp)
-                .blur(80.dp)
-                .background(PurpleStrong.copy(alpha = 0.25f), CircleShape),
-        )
-        Box(
-            Modifier
-                .align(Alignment.CenterStart)
-                .offset(x = (-90).dp)
-                .size(210.dp)
-                .blur(90.dp)
-                .background(Color(0xFF5B21B6).copy(alpha = 0.2f), CircleShape),
-        )
+        Canvas(Modifier.fillMaxSize()) {
+            val topGlowCenter = Offset(size.width * 0.92f, size.height * 0.06f)
+            val topGlowRadius = size.width * 0.72f
+            drawRect(
+                brush = Brush.radialGradient(
+                    colorStops = arrayOf(
+                        0f to PurpleStrong.copy(alpha = 0.28f),
+                        0.55f to PurpleStrong.copy(alpha = 0.09f),
+                        1f to Color.Transparent,
+                    ),
+                    center = topGlowCenter,
+                    radius = topGlowRadius,
+                ),
+            )
+
+            val sideGlowCenter = Offset(size.width * 0.02f, size.height * 0.57f)
+            val sideGlowRadius = size.width * 0.68f
+            drawRect(
+                brush = Brush.radialGradient(
+                    colorStops = arrayOf(
+                        0f to Color(0xFF5B21B6).copy(alpha = 0.2f),
+                        0.62f to Color(0xFF5B21B6).copy(alpha = 0.06f),
+                        1f to Color.Transparent,
+                    ),
+                    center = sideGlowCenter,
+                    radius = sideGlowRadius,
+                ),
+            )
+        }
         content()
     }
 }
@@ -389,7 +423,12 @@ private fun DashboardHeader(armed: Boolean) {
                 .border(1.dp, Purple.copy(alpha = 0.45f), RoundedCornerShape(18.dp)),
             contentAlignment = Alignment.Center,
         ) {
-            Icon(Icons.Rounded.NotificationsActive, contentDescription = null, tint = Purple)
+            Image(
+                painter = painterResource(R.drawable.aksa_logo),
+                contentDescription = "Aksa Xiterz logo",
+                contentScale = ContentScale.Fit,
+                modifier = Modifier.fillMaxSize().padding(2.dp),
+            )
         }
         Spacer(Modifier.width(14.dp))
         Column(Modifier.weight(1f)) {
@@ -583,6 +622,40 @@ private fun InfoChip(text: String) {
 }
 
 @Composable
+private fun ExpandableSectionHeader(
+    title: String,
+    subtitle: String,
+    expanded: Boolean,
+    onToggle: () -> Unit,
+) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(14.dp))
+            .clickable(onClick = onToggle)
+            .padding(vertical = 2.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Box(
+            Modifier.size(40.dp).background(Purple.copy(alpha = 0.12f), RoundedCornerShape(13.dp)),
+            contentAlignment = Alignment.Center,
+        ) {
+            Icon(Icons.Rounded.Security, contentDescription = null, tint = Purple, modifier = Modifier.size(21.dp))
+        }
+        Spacer(Modifier.width(11.dp))
+        Column(Modifier.weight(1f)) {
+            Text(title, fontWeight = FontWeight.SemiBold)
+            Text(subtitle, color = TextSecondary, style = MaterialTheme.typography.bodySmall)
+        }
+        Icon(
+            if (expanded) Icons.Rounded.ExpandLess else Icons.Rounded.ExpandMore,
+            contentDescription = if (expanded) "Hide connection settings" else "Show connection settings",
+            tint = TextSecondary,
+        )
+    }
+}
+
+@Composable
 private fun SectionHeader(icon: ImageVector, title: String, subtitle: String) {
     Row(verticalAlignment = Alignment.CenterVertically) {
         Box(
@@ -640,11 +713,17 @@ private fun GlassPanel(
 }
 
 @Composable
-private fun Input(label: String, value: String, onValueChange: (String) -> Unit) {
+private fun Input(
+    label: String,
+    value: String,
+    readOnly: Boolean = false,
+    onValueChange: (String) -> Unit,
+) {
     OutlinedTextField(
         value = value,
         onValueChange = onValueChange,
         label = { Text(label) },
+        readOnly = readOnly,
         singleLine = true,
         modifier = Modifier.fillMaxWidth(),
         shape = RoundedCornerShape(15.dp),

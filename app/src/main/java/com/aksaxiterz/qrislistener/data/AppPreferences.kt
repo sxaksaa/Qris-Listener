@@ -83,14 +83,21 @@ data class FailedNotificationEvent(
 class AppPreferences(context: Context) {
     private val prefs = securePreferences(context.applicationContext)
 
-    fun settings(): ListenerSettings = ListenerSettings(
-        webhookUrl = prefs.getString("webhook_url", DEFAULT_WEBHOOK_URL).orEmpty().ifBlank { DEFAULT_WEBHOOK_URL },
-        webhookToken = prefs.getString("webhook_token", "").orEmpty(),
-        webhookSecret = prefs.getString("webhook_secret", "").orEmpty(),
-        allowedPackage = prefs.getString("allowed_package", DEFAULT_GOPAY_PACKAGE).orEmpty().ifBlank { DEFAULT_GOPAY_PACKAGE },
-        deviceId = prefs.getString("device_id", DEFAULT_DEVICE_ID).orEmpty().ifBlank { DEFAULT_DEVICE_ID },
-        enabled = prefs.getBoolean("enabled", false),
-    )
+    fun settings(): ListenerSettings {
+        val storedWebhookUrl = prefs.getString("webhook_url", DEFAULT_WEBHOOK_URL)
+            .orEmpty()
+            .ifBlank { DEFAULT_WEBHOOK_URL }
+        val webhookUrl = storedWebhookUrl.takeIf(WebhookUrlPolicy::isAllowed) ?: DEFAULT_WEBHOOK_URL
+
+        return ListenerSettings(
+            webhookUrl = webhookUrl,
+            webhookToken = prefs.getString("webhook_token", "").orEmpty(),
+            webhookSecret = prefs.getString("webhook_secret", "").orEmpty(),
+            allowedPackage = prefs.getString("allowed_package", DEFAULT_GOPAY_PACKAGE).orEmpty().ifBlank { DEFAULT_GOPAY_PACKAGE },
+            deviceId = prefs.getString("device_id", DEFAULT_DEVICE_ID).orEmpty().ifBlank { DEFAULT_DEVICE_ID },
+            enabled = prefs.getBoolean("enabled", false) && WebhookUrlPolicy.isAllowed(webhookUrl),
+        )
+    }
 
     fun save(settings: ListenerSettings) {
         val webhookUrl = settings.webhookUrl.trim()

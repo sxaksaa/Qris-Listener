@@ -11,8 +11,12 @@ object WebhookUrlPolicy {
         val normalized = value.trim()
         val parsed = normalized.toHttpUrlOrNull() ?: return null
 
+        if (normalized != BuildConfig.DEFAULT_WEBHOOK_URL) {
+            return null
+        }
+
         return if (BuildConfig.STAGING_LOOPBACK_ONLY) {
-            parsed.takeIf { normalized == BuildConfig.DEFAULT_WEBHOOK_URL }
+            parsed
         } else {
             parsed.takeIf { it.isHttps }
         }
