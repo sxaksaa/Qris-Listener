@@ -153,6 +153,14 @@ private fun ListenerScreen() {
         onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
     }
 
+    DisposableEffect(preferences, scope) {
+        val stopObserving = preferences.observeStatusChanges {
+            scope.launch { refresh++ }
+        }
+
+        onDispose { stopObserving() }
+    }
+
     val permissionLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.RequestPermission(),
     ) { refresh++ }
