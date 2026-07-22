@@ -43,6 +43,8 @@ class PaymentNotificationListener : NotificationListenerService() {
             extras.getCharSequence(Notification.EXTRA_BIG_TEXT)?.toString(),
         )
 
+        if (PaymentNotificationFilter.shouldIgnore(sbn.notification.flags, title, text)) return
+
         val parsed = PaymentParser.parse(title, text)
         val idMaterial = "${sbn.packageName}|${sbn.key}|${sbn.postTime}|$title|$text"
         val id = MessageDigest.getInstance("SHA-256")
@@ -75,4 +77,10 @@ class PaymentNotificationListener : NotificationListenerService() {
             UploadWorker.enqueue(this)
         }
     }
+}
+
+internal object PaymentNotificationFilter {
+    fun shouldIgnore(flags: Int, title: String, text: String): Boolean =
+        flags and Notification.FLAG_GROUP_SUMMARY != 0 ||
+            (title.isBlank() && text.isBlank())
 }

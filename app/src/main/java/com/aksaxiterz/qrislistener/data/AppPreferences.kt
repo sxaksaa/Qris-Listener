@@ -120,6 +120,16 @@ class AppPreferences(context: Context) {
     fun lastEvent(): NotificationEvent? = prefs.getString("last_event", null)
         ?.let { runCatching { NotificationEvent.fromJson(JSONObject(it)) }.getOrNull() }
 
+    fun observeStatusChanges(onChanged: () -> Unit): () -> Unit {
+        val listener = SharedPreferences.OnSharedPreferenceChangeListener { _, key ->
+            if (key in STATUS_KEYS) onChanged()
+        }
+
+        prefs.registerOnSharedPreferenceChangeListener(listener)
+
+        return { prefs.unregisterOnSharedPreferenceChangeListener(listener) }
+    }
+
     fun enqueue(event: NotificationEvent) = synchronized(LOCK) {
         val items = queue().toMutableList()
         if (items.none { it.id == event.id }) items += event
@@ -183,6 +193,7 @@ class AppPreferences(context: Context) {
         private const val LEGACY_PREFS_NAME = "aksa_listener"
         private const val SECURE_PREFS_NAME = "aksa_listener_secure"
         private const val MIGRATION_COMPLETE = "secure_migration_complete"
+        private val STATUS_KEYS = setOf("last_event", "queue", "failed_queue")
         private val MIGRATED_KEYS = listOf(
             "webhook_url",
             "webhook_token",
