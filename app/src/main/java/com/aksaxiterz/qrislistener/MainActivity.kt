@@ -86,10 +86,16 @@ import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
+import androidx.core.app.NotificationManagerCompat
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.aksaxiterz.qrislistener.data.AppPreferences
+import com.aksaxiterz.qrislistener.data.UploadStatus
+import com.aksaxiterz.qrislistener.listener.ListenerConnection
+import com.aksaxiterz.qrislistener.service.ListenerStatus
+import com.aksaxiterz.qrislistener.service.listenerStatus
 import com.aksaxiterz.qrislistener.network.UploadWorker
 import com.aksaxiterz.qrislistener.network.WebhookUrlPolicy
 import com.aksaxiterz.qrislistener.service.ListenerForegroundService
@@ -145,20 +151,30 @@ private fun ListenerScreen() {
     var showToken by remember { mutableStateOf(false) }
     var showSecret by remember { mutableStateOf(false) }
 
-    DisposableEffect(lifecycleOwner) {
+    DisposableEffect(lifecycleOwner, preferences, scope) {
+        var stopObserving: (() -> Unit)? = null
+        fun startObserving() {
+            if (stopObserving == null) {
+                stopObserving = preferences.observeStatusChanges { scope.launch { refresh++ } }
+            }
+        }
         val observer = LifecycleEventObserver { _, event ->
-            if (event == Lifecycle.Event.ON_RESUME) refresh++
+            when (event) {
+                Lifecycle.Event.ON_START -> startObserving()
+                Lifecycle.Event.ON_RESUME -> refresh++
+                Lifecycle.Event.ON_STOP -> {
+                    stopObserving?.invoke()
+                    stopObserving = null
+                }
+                else -> Unit
+            }
         }
         lifecycleOwner.lifecycle.addObserver(observer)
-        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
-    }
-
-    DisposableEffect(preferences, scope) {
-        val stopObserving = preferences.observeStatusChanges {
-            scope.launch { refresh++ }
+        if (lifecycleOwner.lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)) startObserving()
+        onDispose {
+            lifecycleOwner.lifecycle.removeObserver(observer)
+            stopObserving?.invoke()
         }
-
-        onDispose { stopObserving() }
     }
 
     val permissionLauncher = rememberLauncherForActivityResult(
@@ -167,20 +183,33 @@ private fun ListenerScreen() {
     val lastEvent = remember(refresh) { preferences.lastEvent() }
     val queued = remember(refresh) { preferences.queue().size }
     val failed = remember(refresh) { preferences.failedQueue().size }
-    val connectionConfigured = WebhookUrlPolicy.isAllowed(settings.webhookUrl) &&
-        settings.webhookToken.isNotBlank() &&
-        settings.webhookSecret.isNotBlank() &&
-        settings.allowedPackage.isNotBlank() &&
-        settings.deviceId.isNotBlank()
+    val recentIssues = remember(refresh) { preferences.failedQueue().takeLast(3).asReversed() }
+    val blockedCode = remember(refresh) { preferences.configurationBlockedCode() }
+    val listenerConnected by ListenerConnection.connected.collectAsStateWithLifecycle()
+    val uploadStatus = remember(refresh) { preferences.uploadStatus() }
+    val retryNotBefore = remember(refresh) { preferences.retryNotBefore() }
+    val savedSettings = remember(refresh) { preferences.settings() }
+    val connectionConfigured = WebhookUrlPolicy.isAllowed(savedSettings.webhookUrl) &&
+        savedSettings.webhookToken.isNotBlank() &&
+        savedSettings.webhookSecret.isNotBlank() &&
+        savedSettings.allowedPackage.isNotBlank() &&
+        savedSettings.deviceId.isNotBlank()
     var connectionExpanded by remember { mutableStateOf(!connectionConfigured) }
     val listenerEnabled = remember(refresh) {
-        Settings.Secure.getString(context.contentResolver, "enabled_notification_listeners")
-            ?.contains(context.packageName) == true
+        NotificationManagerCompat.getEnabledListenerPackages(context).contains(context.packageName)
     }
     val notificationPermissionGranted = Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU ||
         ContextCompat.checkSelfPermission(context, Manifest.permission.POST_NOTIFICATIONS) ==
         PackageManager.PERMISSION_GRANTED
-    val fullyArmed = listenerEnabled && settings.enabled && connectionConfigured
+    val overview = listenerStatus(savedSettings.enabled, listenerEnabled, listenerConnected, connectionConfigured,
+        queued, failed, blockedCode, uploadStatus, retryNotBefore)
+    val badge = when {
+        blockedCode != null -> "PAUSED"
+        overview.healthy -> "ARMED"
+        !savedSettings.enabled -> "OFF"
+        listenerEnabled && connectionConfigured -> "WAITING"
+        else -> "SETUP"
+    }
 
     GlassBackground {
         Scaffold(
@@ -199,13 +228,15 @@ private fun ListenerScreen() {
                         .imePadding(),
                     verticalArrangement = Arrangement.spacedBy(18.dp),
                 ) {
-                    DashboardHeader(fullyArmed)
+                    DashboardHeader(overview.healthy, badge)
                     StatusCard(
+                        status = overview,
                         access = listenerEnabled,
-                        forwarding = settings.enabled,
                         configured = connectionConfigured,
                         queued = queued,
                         failed = failed,
+                        blocked = blockedCode != null,
+                        onFixConfiguration = { connectionExpanded = true },
                     )
                     GlassPanel {
                         ExpandableSectionHeader(
@@ -288,7 +319,7 @@ private fun ListenerScreen() {
                                         )
                                         settings = cleanSettings
                                         preferences.save(cleanSettings)
-                                        preferences.retryConfigurationFailures()
+                                        if (cleanSettings.enabled) preferences.retryConfigurationFailures()
 
                                         if (cleanSettings.enabled) {
                                             UploadWorker.enqueue(context)
@@ -311,7 +342,9 @@ private fun ListenerScreen() {
                                         scope.launch {
                                             snackbar.showSnackbar(
                                                 if (cleanSettings.enabled && cleanConnectionConfigured) {
-                                                    "Encrypted configuration saved. Listener guard started."
+                                                    "Configuration saved. Pending uploads will retry."
+                                                } else if (!cleanSettings.enabled && cleanConnectionConfigured) {
+                                                    "Configuration saved. Forwarding is off; pending payments are retained."
                                                 } else {
                                                     "Configuration saved. Complete all fields before forwarding."
                                                 },
@@ -327,7 +360,7 @@ private fun ListenerScreen() {
                                 ) {
                                     Icon(Icons.Rounded.Lock, contentDescription = null)
                                     Spacer(Modifier.width(8.dp))
-                                    Text("Save encrypted configuration", fontWeight = FontWeight.Bold)
+                                    Text(if (blockedCode != null) "Save & retry uploads" else "Save configuration", fontWeight = FontWeight.Bold)
                                 }
                             }
                         }
@@ -349,6 +382,18 @@ private fun ListenerScreen() {
                         },
                     )
 
+                    if (recentIssues.isNotEmpty()) {
+                        GlassPanel {
+                            SectionHeader(Icons.Rounded.ErrorOutline, "Device issues", "Saved on this phone for review. Latest ${recentIssues.size} of $failed.")
+                            recentIssues.forEach { issue ->
+                                Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                                    Text("HTTP ${issue.responseCode} · ${issue.event.amount?.let(::formatIdr) ?: "Unknown amount"}", fontWeight = FontWeight.SemiBold, color = Warning)
+                                    Text(SimpleDateFormat("dd MMM, HH:mm:ss", Locale.getDefault()).format(Date(issue.failedAt)), color = TextSecondary)
+                                    Text(if (issue.responseCode in AppPreferences.CONFIGURATION_ERRORS) "Correct the secure configuration, then Save & retry uploads." else "The server rejected this event. Check the website admin before retrying it.", color = TextSecondary, style = MaterialTheme.typography.bodySmall)
+                                }
+                            }
+                        }
+                    }
                     LastEventCard(lastEvent = lastEvent, onRefresh = { refresh++ })
 
                     Row(
@@ -417,7 +462,7 @@ private fun GlassBackground(content: @Composable () -> Unit) {
 }
 
 @Composable
-private fun DashboardHeader(armed: Boolean) {
+private fun DashboardHeader(armed: Boolean, badge: String) {
     Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
         Box(
             Modifier
@@ -443,12 +488,12 @@ private fun DashboardHeader(armed: Boolean) {
             Text("Aksa QRIS Listener", style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.Bold)
             Text("Secure payment notification bridge", color = TextSecondary)
         }
-        StatusBadge(armed)
+        StatusBadge(armed, badge)
     }
 }
 
 @Composable
-private fun StatusBadge(armed: Boolean) {
+private fun StatusBadge(armed: Boolean, label: String) {
     val color = if (armed) Positive else Warning
     Surface(
         color = color.copy(alpha = 0.1f),
@@ -461,45 +506,55 @@ private fun StatusBadge(armed: Boolean) {
         ) {
             Box(Modifier.size(7.dp).background(color, CircleShape))
             Spacer(Modifier.width(6.dp))
-            Text(if (armed) "ARMED" else "SETUP", color = color, style = MaterialTheme.typography.labelSmall, fontWeight = FontWeight.Bold)
+            Text(label, color = color, style = MaterialTheme.typography.labelSmall, fontWeight = FontWeight.Bold)
         }
     }
 }
 
 @Composable
-private fun StatusCard(access: Boolean, forwarding: Boolean, configured: Boolean, queued: Int, failed: Int) {
+private fun StatusCard(
+    status: ListenerStatus,
+    access: Boolean,
+    configured: Boolean,
+    queued: Int,
+    failed: Int,
+    blocked: Boolean,
+    onFixConfiguration: () -> Unit,
+) {
     GlassPanel(accent = true) {
         Row(verticalAlignment = Alignment.CenterVertically) {
             Column(Modifier.weight(1f)) {
                 Text(
-                    if (access && forwarding && configured) "Listener is protected" else "Setup needs attention",
+                    status.title,
                     style = MaterialTheme.typography.titleMedium,
                     fontWeight = FontWeight.Bold,
                 )
                 Text(
-                    if (access && forwarding && configured) {
-                        "Foreground guard and durable retry are active."
-                    } else {
-                        "Complete the items below before accepting payments."
-                    },
+                    status.detail,
                     color = TextSecondary,
                     style = MaterialTheme.typography.bodySmall,
                 )
             }
             Icon(
-                if (access && forwarding && configured) Icons.Rounded.CheckCircle else Icons.Rounded.WarningAmber,
+                if (status.healthy) Icons.Rounded.CheckCircle else Icons.Rounded.WarningAmber,
                 contentDescription = null,
-                tint = if (access && forwarding && configured) Positive else Warning,
+                tint = if (status.healthy) Positive else Warning,
                 modifier = Modifier.size(28.dp),
             )
         }
         Row(horizontalArrangement = Arrangement.spacedBy(9.dp)) {
             StatusTile("Access", if (access) "Granted" else "Missing", access, Modifier.weight(1f))
-            StatusTile("Connection", if (configured) "Ready" else "Incomplete", configured, Modifier.weight(1f))
+            StatusTile("Configuration", if (configured) "Saved" else "Incomplete", configured, Modifier.weight(1f))
         }
         Row(horizontalArrangement = Arrangement.spacedBy(9.dp)) {
             QueueTile(Icons.Rounded.CloudQueue, "Queued", queued, Warning, Modifier.weight(1f))
-            QueueTile(Icons.Rounded.ErrorOutline, "Review", failed, Danger, Modifier.weight(1f))
+            QueueTile(Icons.Rounded.ErrorOutline, "Device issues", failed, Danger, Modifier.weight(1f))
+        }
+        Text(status.lastUpload, color = TextSecondary, style = MaterialTheme.typography.bodySmall)
+        if (blocked) {
+            OutlinedButton(onClick = onFixConfiguration, modifier = Modifier.fillMaxWidth()) {
+                Text("Review secure configuration")
+            }
         }
     }
 }

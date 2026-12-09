@@ -13,6 +13,11 @@ val keystoreProperties = Properties().apply {
     }
 }
 
+val nextKeystoreFile = rootProject.file("next-keystore.properties")
+val nextKeystore = Properties().apply {
+    if (nextKeystoreFile.exists()) nextKeystoreFile.inputStream().use(::load)
+}
+
 android {
     namespace = "com.aksaxiterz.qrislistener"
     compileSdk = 35
@@ -21,8 +26,8 @@ android {
         applicationId = "com.aksaxiterz.qrislistener"
         minSdk = 26
         targetSdk = 35
-        versionCode = 6
-        versionName = "0.3.3"
+        versionCode = 9
+        versionName = "0.5.0"
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         manifestPlaceholders["appLabel"] = "Aksa QRIS Listener"
         buildConfigField(
@@ -38,7 +43,20 @@ android {
         buildConfig = true
     }
 
+    testOptions {
+        unitTests.isIncludeAndroidResources = true
+    }
+    testBuildType = "optimizedStaging"
+
     signingConfigs {
+        create("next") {
+            if (nextKeystoreFile.exists()) {
+                storeFile = rootProject.file(nextKeystore.getProperty("storeFile"))
+                storePassword = nextKeystore.getProperty("storePassword")
+                keyAlias = nextKeystore.getProperty("keyAlias")
+                keyPassword = nextKeystore.getProperty("keyPassword")
+            }
+        }
         create("release") {
             if (keystorePropertiesFile.exists()) {
                 storeFile = rootProject.file(keystoreProperties.getProperty("storeFile"))
@@ -62,8 +80,34 @@ android {
             buildConfigField("boolean", "STAGING_LOOPBACK_ONLY", "true")
         }
         getByName("release") {
-            isMinifyEnabled = false
-            signingConfig = signingConfigs.getByName("release")
+            isMinifyEnabled = true
+            isShrinkResources = true
+            proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro")
+            if (keystorePropertiesFile.exists()) {
+                signingConfig = signingConfigs.getByName("release")
+            }
+        }
+        create("optimizedStaging") {
+            initWith(getByName("release"))
+            isShrinkResources = true
+            applicationIdSuffix = ".optimized.staging"
+            versionNameSuffix = "-optimized-staging"
+            signingConfig = signingConfigs.getByName("debug")
+            manifestPlaceholders["appLabel"] = "Aksa QRIS Optimized Test"
+            buildConfigField("String", "DEFAULT_WEBHOOK_URL", "\"http://127.0.0.1:8087/api/payments/gopay-qris/notifications\"")
+            buildConfigField("boolean", "STAGING_LOOPBACK_ONLY", "true")
+            matchingFallbacks += "release"
+            testProguardFiles("test-proguard-rules.pro")
+            proguardFile("optimized-staging-proguard-rules.pro")
+        }
+        create("next") {
+            initWith(getByName("release"))
+            isShrinkResources = true
+            applicationIdSuffix = ".next"
+            versionNameSuffix = "-next"
+            manifestPlaceholders["appLabel"] = "Aksa QRIS Listener Baru"
+            signingConfig = signingConfigs.getByName("next")
+            matchingFallbacks += "release"
         }
     }
 
@@ -87,6 +131,9 @@ dependencies {
     implementation("androidx.work:work-runtime-ktx:2.10.0")
     implementation("com.squareup.okhttp3:okhttp:4.12.0")
     testImplementation("junit:junit:4.13.2")
+    testImplementation("org.robolectric:robolectric:4.14.1")
+    testImplementation("androidx.work:work-testing:2.10.0")
+    testImplementation("com.squareup.okhttp3:mockwebserver:4.12.0")
     androidTestImplementation("androidx.test.ext:junit:1.2.1")
     androidTestImplementation("androidx.test:core-ktx:1.6.1")
     androidTestImplementation("androidx.test:runner:1.6.2")
