@@ -7,6 +7,14 @@ import org.junit.Test
 
 class PaymentNotificationFilterTest {
     @Test
+    fun onlyProcessesExactConfiguredPackage() {
+        assertTrue(PaymentNotificationFilter.acceptsPackage("com.gojek.gopaymerchant", "com.gojek.gopaymerchant"))
+        assertFalse(PaymentNotificationFilter.acceptsPackage("com.example.chat", "com.gojek.gopaymerchant"))
+        assertFalse(PaymentNotificationFilter.acceptsPackage("com.gojek.gopaymerchant.fake", "com.gojek.gopaymerchant"))
+        assertFalse(PaymentNotificationFilter.acceptsPackage("com.example.chat", ""))
+    }
+
+    @Test
     fun ignoresGroupSummaryEvenWhenItContainsText() {
         assertTrue(
             PaymentNotificationFilter.shouldIgnore(

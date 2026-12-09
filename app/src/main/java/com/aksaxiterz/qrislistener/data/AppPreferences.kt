@@ -19,6 +19,7 @@ data class ListenerSettings(
     val allowedPackage: String = DEFAULT_GOPAY_PACKAGE,
     val deviceId: String = DEFAULT_DEVICE_ID,
     val enabled: Boolean = false,
+    val configurationRevision: Long = 0,
 )
 
 val DEFAULT_WEBHOOK_URL: String = BuildConfig.DEFAULT_WEBHOOK_URL
@@ -80,8 +81,15 @@ data class FailedNotificationEvent(
     }
 }
 
-class AppPreferences(context: Context) {
-    private val prefs = securePreferences(context.applicationContext)
+data class UploadStatus(
+    val attemptedAt: Long,
+    val responseCode: Int?,
+    val serverStatus: String,
+    val acceptedAt: Long,
+)
+
+class AppPreferences internal constructor(private val prefs: SharedPreferences) {
+    constructor(context: Context) : this(securePreferences(context.applicationContext))
 
     fun settings(): ListenerSettings {
         val storedWebhookUrl = prefs.getString("webhook_url", DEFAULT_WEBHOOK_URL)
@@ -93,28 +101,47 @@ class AppPreferences(context: Context) {
             webhookUrl = webhookUrl,
             webhookToken = prefs.getString("webhook_token", "").orEmpty(),
             webhookSecret = prefs.getString("webhook_secret", "").orEmpty(),
-            allowedPackage = prefs.getString("allowed_package", DEFAULT_GOPAY_PACKAGE).orEmpty().ifBlank { DEFAULT_GOPAY_PACKAGE },
+            allowedPackage = allowedPackage(),
             deviceId = prefs.getString("device_id", DEFAULT_DEVICE_ID).orEmpty().ifBlank { DEFAULT_DEVICE_ID },
             enabled = prefs.getBoolean("enabled", false) && WebhookUrlPolicy.isAllowed(webhookUrl),
+            configurationRevision = prefs.getLong("configuration_revision", 0),
         )
     }
 
-    fun save(settings: ListenerSettings) {
+    fun allowedPackage(): String = prefs.getString("allowed_package", DEFAULT_GOPAY_PACKAGE)
+        .orEmpty().ifBlank { DEFAULT_GOPAY_PACKAGE }
+
+    fun save(settings: ListenerSettings) = synchronized(LOCK) {
         val webhookUrl = settings.webhookUrl.trim()
-        prefs.edit()
+        val connectionChanged = this.settings().let { previous ->
+            previous.webhookUrl != webhookUrl ||
+                previous.webhookToken != settings.webhookToken.trim() ||
+                previous.webhookSecret != settings.webhookSecret.trim() ||
+                previous.deviceId != settings.deviceId.trim()
+        }
+        val editor = prefs.edit()
             .putString("webhook_url", webhookUrl)
             .putString("webhook_token", settings.webhookToken.trim())
             .putString("webhook_secret", settings.webhookSecret.trim())
             .putString("allowed_package", settings.allowedPackage.trim())
             .putString("device_id", settings.deviceId.trim())
             .putBoolean("enabled", settings.enabled && WebhookUrlPolicy.isAllowed(webhookUrl))
-            .apply()
+            .putLong("configuration_revision", prefs.getLong("configuration_revision", 0) + 1)
+            .remove("configuration_blocked_code")
+        if (connectionChanged) {
+            editor.remove("upload_attempted_at").remove("upload_accepted_at")
+                .remove("upload_response_code").remove("upload_server_status")
+        }
+        editor.apply()
     }
 
     fun deviceId(): String = settings().deviceId
 
     fun saveLastEvent(event: NotificationEvent) {
-        prefs.edit().putString("last_event", event.toJson().toString()).apply()
+        val value = event.toJson().toString()
+        if (prefs.getString("last_event", null) != value) {
+            prefs.edit().putString("last_event", value).apply()
+        }
     }
 
     fun lastEvent(): NotificationEvent? = prefs.getString("last_event", null)
@@ -130,11 +157,79 @@ class AppPreferences(context: Context) {
         return { prefs.unregisterOnSharedPreferenceChangeListener(listener) }
     }
 
-    fun enqueue(event: NotificationEvent) = synchronized(LOCK) {
+    fun enqueue(event: NotificationEvent): Boolean = synchronized(LOCK) {
         val items = queue().toMutableList()
-        if (items.none { it.id == event.id }) items += event
+        if (items.any { it.id == event.id } ||
+            failedQueue().any { it.event.id == event.id } ||
+            acknowledgedIds().contains(event.id)
+        ) return@synchronized false
+        items += event
         writeQueue(items)
+        true
     }
+
+    fun uploadStatus(): UploadStatus? {
+        val attemptedAt = prefs.getLong("upload_attempted_at", 0)
+        if (attemptedAt == 0L) return null
+        return UploadStatus(
+            attemptedAt = attemptedAt,
+            responseCode = prefs.getInt("upload_response_code", 0).takeIf { it != 0 },
+            serverStatus = prefs.getString("upload_server_status", "").orEmpty(),
+            acceptedAt = prefs.getLong("upload_accepted_at", 0),
+        )
+    }
+
+    fun recordUploadFailure(responseCode: Int?) {
+        prefs.edit()
+            .putLong("upload_attempted_at", System.currentTimeMillis())
+            .putInt("upload_response_code", responseCode ?: 0)
+            .putString("upload_server_status", "")
+            .apply()
+    }
+
+    fun retryNotBefore(): Long = prefs.getLong("upload_retry_not_before", 0).coerceAtLeast(0)
+
+    fun configurationBlockedCode(): Int? = prefs.getInt("configuration_blocked_code", 0)
+        .takeIf { it in CONFIGURATION_ERRORS }
+
+    fun pauseForConfiguration(responseCode: Int, revision: Long): Boolean = synchronized(LOCK) {
+        require(responseCode in CONFIGURATION_ERRORS)
+        // A rejection for credentials edited during the request must not pause the new configuration.
+        if (prefs.getLong("configuration_revision", 0) != revision) return@synchronized false
+        check(prefs.edit()
+            .putInt("configuration_blocked_code", responseCode)
+            .putLong("upload_attempted_at", System.currentTimeMillis())
+            .putInt("upload_response_code", responseCode)
+            .putString("upload_server_status", "")
+            .commit()) { "Could not persist configuration pause" }
+        true
+    }
+
+    fun deferUploadsUntil(notBefore: Long) = synchronized(LOCK) {
+        check(prefs.edit().putLong("upload_retry_not_before", maxOf(retryNotBefore(), notBefore)).commit()) {
+            "Could not persist webhook retry deadline"
+        }
+    }
+
+    fun acknowledge(id: String, responseCode: Int, serverStatus: String) = synchronized(LOCK) {
+        val now = System.currentTimeMillis()
+        val recentIds = (acknowledgedIds().filterNot { it == id } + id).takeLast(256)
+        // Queue removal and the acknowledgement are committed together before another event is sent.
+        check(prefs.edit()
+            .putString("queue", eventsJson(queue().filterNot { it.id == id }))
+            .putString("acknowledged_ids", JSONArray(recentIds).toString())
+            .putLong("upload_attempted_at", now)
+            .putLong("upload_accepted_at", now)
+            .putInt("upload_response_code", responseCode)
+            .putString("upload_server_status", serverStatus.take(64))
+            .remove("upload_retry_not_before")
+            .commit()) { "Could not persist webhook acknowledgement" }
+    }
+
+    private fun acknowledgedIds(): List<String> = runCatching {
+        val array = JSONArray(prefs.getString("acknowledged_ids", "[]"))
+        (0 until array.length()).map(array::getString)
+    }.getOrDefault(emptyList())
 
     fun queue(): List<NotificationEvent> = synchronized(LOCK) {
         val raw = prefs.getString("queue", "[]") ?: "[]"
@@ -157,8 +252,12 @@ class AppPreferences(context: Context) {
             .filterNot { it.event.id == event.id }
             .plus(FailedNotificationEvent(event, responseCode, System.currentTimeMillis()))
 
-        writeFailedQueue(failures)
-        writeQueue(queue().filterNot { it.id == event.id })
+        val array = JSONArray()
+        failures.forEach { array.put(it.toJson()) }
+        check(prefs.edit()
+            .putString("failed_queue", array.toString())
+            .putString("queue", eventsJson(queue().filterNot { it.id == event.id }))
+            .commit()) { "Could not persist failed webhook" }
     }
 
     fun failedQueue(): List<FailedNotificationEvent> = synchronized(LOCK) {
@@ -170,30 +269,35 @@ class AppPreferences(context: Context) {
     }
 
     fun retryConfigurationFailures() = synchronized(LOCK) {
-        val (recoverable, retained) = failedQueue().partition { it.responseCode in listOf(401, 403, 404) }
+        val (recoverable, retained) = failedQueue().partition { it.responseCode in CONFIGURATION_ERRORS }
+        if (recoverable.isEmpty()) return@synchronized
         val queued = (queue() + recoverable.map { it.event }).distinctBy { it.id }
+        val failures = JSONArray()
+        retained.forEach { failures.put(it.toJson()) }
+        check(prefs.edit()
+            .putString("queue", eventsJson(queued))
+            .putString("failed_queue", failures.toString())
+            .commit()) { "Could not persist retried webhooks" }
+    }
 
-        writeQueue(queued)
-        writeFailedQueue(retained)
+    private fun eventsJson(events: List<NotificationEvent>): String {
+        val array = JSONArray()
+        events.forEach { array.put(it.toJson()) }
+        return array.toString()
     }
 
     private fun writeQueue(events: List<NotificationEvent>) {
-        val array = JSONArray()
-        events.forEach { array.put(it.toJson()) }
-        prefs.edit().putString("queue", array.toString()).commit()
-    }
-
-    private fun writeFailedQueue(events: List<FailedNotificationEvent>) {
-        val array = JSONArray()
-        events.forEach { array.put(it.toJson()) }
-        prefs.edit().putString("failed_queue", array.toString()).commit()
+        check(prefs.edit().putString("queue", eventsJson(events)).commit()) {
+            "Could not persist webhook queue"
+        }
     }
 
     companion object {
         private const val LEGACY_PREFS_NAME = "aksa_listener"
         private const val SECURE_PREFS_NAME = "aksa_listener_secure"
         private const val MIGRATION_COMPLETE = "secure_migration_complete"
-        private val STATUS_KEYS = setOf("last_event", "queue", "failed_queue")
+        val CONFIGURATION_ERRORS = setOf(401, 403, 404)
+        private val STATUS_KEYS = setOf("last_event", "queue", "failed_queue", "upload_attempted_at", "upload_retry_not_before", "configuration_blocked_code", "configuration_revision", "enabled")
         private val MIGRATED_KEYS = listOf(
             "webhook_url",
             "webhook_token",

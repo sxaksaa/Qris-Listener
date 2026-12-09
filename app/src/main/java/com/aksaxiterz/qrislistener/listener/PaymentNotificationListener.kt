@@ -17,6 +17,7 @@ class PaymentNotificationListener : NotificationListenerService() {
 
     override fun onListenerConnected() {
         super.onListenerConnected()
+        ListenerConnection.update(true)
         val settings = AppPreferences(this).settings()
 
         if (settings.enabled) {
@@ -30,12 +31,24 @@ class PaymentNotificationListener : NotificationListenerService() {
 
     override fun onListenerDisconnected() {
         super.onListenerDisconnected()
+        ListenerConnection.update(false)
         NotificationListenerService.requestRebind(
             ComponentName(this, PaymentNotificationListener::class.java),
         )
     }
 
+    override fun onDestroy() {
+        ListenerConnection.update(false)
+        super.onDestroy()
+    }
+
     private fun processNotification(sbn: StatusBarNotification) {
+        val preferences = AppPreferences(this)
+        // Most callbacks belong to other apps. Do not parse or hash their notifications.
+        // Read only the package setting; webhook credentials are not needed for this filter.
+        if (!PaymentNotificationFilter.acceptsPackage(sbn.packageName, preferences.allowedPackage())) return
+        val settings = preferences.settings()
+
         val extras = sbn.notification.extras
         val title = extras.getCharSequence(Notification.EXTRA_TITLE)?.toString().orEmpty().trim()
         val text = PaymentParser.canonicalText(
@@ -60,11 +73,7 @@ class PaymentNotificationListener : NotificationListenerService() {
             classification = parsed.classification,
         )
 
-        val preferences = AppPreferences(this)
-        val settings = preferences.settings()
-        if (settings.allowedPackage.isBlank() || sbn.packageName == settings.allowedPackage) {
-            preferences.saveLastEvent(event)
-        }
+        preferences.saveLastEvent(event)
 
         val eligible = settings.enabled &&
             settings.allowedPackage.isNotBlank() &&
@@ -72,14 +81,16 @@ class PaymentNotificationListener : NotificationListenerService() {
             parsed.classification == "success" &&
             parsed.amount != null
 
-        if (eligible) {
-            preferences.enqueue(event)
+        if (eligible && preferences.enqueue(event)) {
             UploadWorker.enqueue(this)
         }
     }
 }
 
 internal object PaymentNotificationFilter {
+    fun acceptsPackage(packageName: String, allowedPackage: String): Boolean =
+        allowedPackage.isNotBlank() && packageName == allowedPackage
+
     fun shouldIgnore(flags: Int, title: String, text: String): Boolean =
         flags and Notification.FLAG_GROUP_SUMMARY != 0 ||
             (title.isBlank() && text.isBlank())

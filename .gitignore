@@ -9,9 +9,12 @@
 .cxx
 app/build
 /keystore.properties
+/next-keystore.properties
 /aksa-qris-release.jks
 *.apk
 *.aab
 *.jks
 *.keystore
 /.agents
+__pycache__/
+*.py[cod]
